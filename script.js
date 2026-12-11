@@ -574,7 +574,8 @@
         state.antimatter += offlineA;
         state.runMatterEarned += offlineM;
         state.lifetimeMatterEarned += offlineM;
-        setTimeout(() => showToast(`Welcome back! +${formatNum(offlineM)} Matter, +${formatNum(offlineE)} Energy`), 400);
+        if (window.HUDUI) { window.HUDUI.fmt = formatNum; window.HUDUI.offline({ seconds: elapsedSec, matter: offlineM, energy: offlineE, antimatter: offlineA }); }
+        else setTimeout(() => showToast(`Welcome back! +${formatNum(offlineM)} Matter, +${formatNum(offlineE)} Energy`), 400);
       }
     } catch (e) {
       console.warn("Load failed:", e);
@@ -594,6 +595,7 @@
 
   let toastTimer = null;
   function showToast(msg) {
+    if (window.HUDUI) { window.HUDUI.fmt = formatNum; window.HUDUI.toast(msg); return; }
     const el = document.getElementById("toast");
     el.textContent = msg;
     el.classList.add("show");
@@ -1234,6 +1236,28 @@
   /* =========================================================================
      7. FULL 10-ERA 3D COSMOS ENGINE
   ========================================================================= */
+  /* Per-era scene palette, readable by UI code: window.EraTheme[eraId] */
+  window.EraTheme = {
+    0: { primary: "#38bdf8", secondary: "#34d399", nebula: "#0c4a6e" },
+    1: { primary: "#fbbf24", secondary: "#fb923c", nebula: "#7c2d12" },
+    2: { primary: "#67e8f9", secondary: "#60a5fa", nebula: "#155e75" },
+    3: { primary: "#c084fc", secondary: "#f0abfc", nebula: "#581c87" },
+    4: { primary: "#f472b6", secondary: "#a78bfa", nebula: "#831843" },
+    5: { primary: "#a78bfa", secondary: "#38bdf8", nebula: "#4c1d95" },
+    6: { primary: "#34d399", secondary: "#a3e635", nebula: "#064e3b" },
+    7: { primary: "#38bdf8", secondary: "#e879f9", nebula: "#1e3a8a" },
+    8: { primary: "#e879f9", secondary: "#22d3ee", nebula: "#701a75" },
+    9: { primary: "#fde047", secondary: "#fb923c", nebula: "#713f12" }
+  };
+  const sceneFx = () => {
+    const S = window.Settings || {};
+    return { reduced: !!S.reducedMotion, fx: S.effects !== false && S.effects !== "off" };
+  };
+  const hexRgba = (h, a) => {
+    const n = parseInt(String(h).replace("#", ""), 16) || 0;
+    return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+  };
+
   class Cosmos3DEngine {
     constructor(canvas) {
       this.canvas = canvas;
@@ -1256,6 +1280,23 @@
       this.clickBeams = [];
       this.burstParticles = [];
       this.shockwaves = [];
+      // cinematic / fx state
+      this.shake = 0;
+      this.punch = 0;
+      this.focusX = 0; this.focusY = 0; this.focusTX = 0; this.focusTY = 0;
+      this.lastInput = 0;
+      this.pops = [];
+      this.combo = 0;
+      this.lastClickT = -10;
+      this.fpsEma = 60;
+      this.quality = 2; // 2 high, 1 medium, 0 low
+      this.qualityCool = 0;
+      this.bloomCanvas = document.createElement("canvas");
+      this.bloomCtx = this.bloomCanvas.getContext("2d");
+      this.nebulae = [];
+      for (let i = 0; i < 4; i++) {
+        this.nebulae.push({ a: Math.random() * 6.28, d: 0.15 + Math.random() * 0.35, r: 0.35 + Math.random() * 0.3, sp: 0.01 + Math.random() * 0.02, c: i % 2 });
+      }
 
       this.gpuPlanets = new GPUPlanetRenderer(768);
 
@@ -1555,6 +1596,7 @@
         this.currentEra = eraIndex;
         this.eraTransition = instant ? 0 : 1.0;
         this.targetZoom = 1.0;
+        if (!instant) this.shake = Math.max(this.shake, 6);
       }
     }
 
@@ -1569,17 +1611,36 @@
 
     triggerClickEffect(screenX, screenY) {
       this.pulse = 1.0;
+      {
+        const fxs = sceneFx();
+        const now = performance.now() * 0.001;
+        this.lastInput = now;
+        this.combo = now - this.lastClickT < 0.9 ? this.combo + 1 : 1;
+        this.lastClickT = now;
+        if (!fxs.reduced) {
+          this.shake = Math.min(9, this.shake + 2.2 + Math.min(this.combo, 20) * 0.12);
+          this.punch = Math.min(0.1, this.punch + 0.035);
+          // zoom-to-structure: ease the camera toward the clicked spot, then relax
+          this.focusTX = (this.width * 0.5 - screenX) * 0.12;
+          this.focusTY = (this.getCenterY() - screenY) * 0.12;
+        }
+        if (fxs.fx && this.combo > 0 && this.combo % 10 === 0) {
+          const th = (window.EraTheme || {})[this.currentEra] || {};
+          this.pops.push({ x: screenX, y: screenY, text: `COMBO x${this.combo}`, life: 1, color: th.primary || "#fff", size: 28 });
+        }
+      }
       const colors = [
         "#38bdf8", "#fbbf24", "#67e8f9", "#c084fc", "#f472b6",
         "#a78bfa", "#34d399", "#38bdf8", "#e879f9", "#fde047"
       ];
       const col = colors[this.currentEra] || "#38bdf8";
 
-      for (let i = 0; i < 12; i++) {
+      const nBurst = this.quality >= 2 ? 22 : this.quality === 1 ? 14 : 8;
+      for (let i = 0; i < nBurst; i++) {
         const a = Math.random() * Math.PI * 2;
         const spd = 2.0 + Math.random() * 4.2;
         this.burstParticles.push({
-          x: screenX, y: screenY,
+          px: screenX, py: screenY, x: screenX, y: screenY,
           vx: Math.cos(a) * spd, vy: Math.sin(a) * spd,
           life: 1.0, color: col
         });
@@ -1648,6 +1709,30 @@
       this.pulse *= Math.exp(-10 * dt);
       this.eraTransition *= Math.exp(-4.5 * dt);
 
+      const fxs = sceneFx();
+      // auto quality scaling by FPS
+      if (dt > 0 && dt < 0.5) this.fpsEma += (1 / dt - this.fpsEma) * 0.05;
+      this.qualityCool -= dt;
+      if (this.qualityCool <= 0) {
+        if (this.fpsEma < 30 && this.quality > 0) { this.quality--; this.qualityCool = 3; }
+        else if (this.fpsEma > 57 && this.quality < 2) { this.quality++; this.qualityCool = 8; }
+      }
+      // idle cinematic drift
+      if (Math.abs(this.velX) + Math.abs(this.velY) > 0.0008) this.lastInput = t;
+      const idle = !fxs.reduced && t - this.lastInput > 6 ? Math.min(1, (t - this.lastInput - 6) / 4) : 0;
+      if (idle > 0) {
+        this.rotY += 0.05 * dt * idle;
+        this.rotX += (0.28 + Math.sin(t * 0.13) * 0.16 - this.rotX) * Math.min(1, 0.4 * dt * idle);
+      }
+      this.shake *= Math.exp(-7 * dt);
+      this.punch *= Math.exp(-6 * dt);
+      const fk = 1 - Math.exp(-5 * dt);
+      this.focusX += (this.focusTX - this.focusX) * fk;
+      this.focusY += (this.focusTY - this.focusY) * fk;
+      this.focusTX *= Math.exp(-2.2 * dt);
+      this.focusTY *= Math.exp(-2.2 * dt);
+      const theme = (window.EraTheme || {})[this.currentEra] || {};
+
       const bgPalettes = [
         ["#07142e", "#02050c"], ["#1a0f06", "#03040a"], ["#071a2b", "#02050b"],
         ["#130926", "#020309"], ["#110c2a", "#020309"], ["#1c0922", "#030208"],
@@ -1664,8 +1749,30 @@
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, this.width, this.height);
 
-      for (const s of this.stars) {
-        const p = this.project(s.x, s.y, s.z, this.rotX * 0.3, this.rotY * 0.25);
+      // nebula backdrop
+      if (fxs.fx && this.quality >= 1) {
+        const nm = Math.max(this.width, this.height);
+        ctx.globalCompositeOperation = "lighter";
+        for (const nb of this.nebulae) {
+          const a = nb.a + t * nb.sp - this.rotY * 0.08;
+          const nx = this.width * 0.5 + Math.cos(a) * nb.d * nm;
+          const ny = cy + Math.sin(a * 1.3) * nb.d * nm * 0.5;
+          const nrad = nb.r * nm * 0.6;
+          if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nrad) || nrad <= 0) continue;
+          const g = ctx.createRadialGradient(nx, ny, 0, nx, ny, nrad);
+          g.addColorStop(0, hexRgba(nb.c ? (theme.secondary || "#38bdf8") : (theme.nebula || "#1e3a8a"), nb.c ? 0.08 : 0.28));
+          g.addColorStop(1, "rgba(0,0,0,0)");
+          ctx.fillStyle = g;
+          ctx.fillRect(0, 0, this.width, this.height);
+        }
+        ctx.globalCompositeOperation = "source-over";
+      }
+
+      const starLimit = this.quality >= 2 ? this.stars.length : this.quality === 1 ? 220 : 110;
+      for (let si = 0; si < starLimit; si++) {
+        const s = this.stars[si];
+        if (!s.k) s.k = 0.12 + (1 - (Math.hypot(s.x, s.y, s.z) - 760) / 1050) * 0.4; // parallax depth layer
+        const p = this.project(s.x, s.y, s.z, this.rotX * s.k, this.rotY * s.k * 0.9 + t * 0.004 * s.k);
         if (p.scale <= 0) continue;
         const alpha = 0.28 + 0.48 * Math.sin(t * 2 + s.twinkle);
         ctx.fillStyle = `hsla(${s.hue}, 85%, 86%, ${alpha})`;
@@ -1677,6 +1784,15 @@
         this.renderDarkEnergyAura(ctx, t);
       }
 
+      ctx.save();
+      {
+        const sc = 1 + this.punch + this.eraTransition * 0.55 + (idle ? Math.sin(t * 0.2) * 0.02 * idle : 0);
+        const sx = this.shake > 0.05 ? (Math.random() - 0.5) * this.shake : 0;
+        const sy = this.shake > 0.05 ? (Math.random() - 0.5) * this.shake : 0;
+        ctx.translate(this.width * 0.5 + this.focusX + sx, cy + this.focusY + sy);
+        ctx.scale(sc, sc);
+        ctx.translate(-this.width * 0.5, -cy);
+      }
       switch (this.currentEra) {
         case 0: this.renderEarthScene(ctx, t); break;
         case 1: this.renderSolarScene(ctx, t, dt); break;
@@ -1689,6 +1805,7 @@
         case 8: this.renderOmniverseScene(ctx, t); break;
         default: this.renderArchitectVoidScene(ctx, t); break;
       }
+      ctx.restore();
 
       for (let i = this.shockwaves.length - 1; i >= 0; i--) {
         const sw = this.shockwaves[i];
@@ -1729,17 +1846,93 @@
 
       for (let i = this.burstParticles.length - 1; i >= 0; i--) {
         const bp = this.burstParticles[i];
+        bp.px = bp.x; bp.py = bp.y;
         bp.x += bp.vx * dt * 60;
         bp.y += bp.vy * dt * 60;
         bp.life -= 2.0 * dt;
         if (bp.life <= 0) { this.burstParticles.splice(i, 1); continue; }
         ctx.globalAlpha = bp.life;
         ctx.fillStyle = bp.color;
+        if (fxs.fx && bp.px !== undefined) {
+          ctx.strokeStyle = bp.color;
+          ctx.lineWidth = 2.2 * bp.life;
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.moveTo(bp.x - bp.vx * 3.2, bp.y - bp.vy * 3.2);
+          ctx.lineTo(bp.x, bp.y);
+          ctx.stroke();
+        }
         ctx.beginPath();
         ctx.arc(bp.x, bp.y, 3.0 * bp.life, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.globalAlpha = 1;
+
+      // era fly-through warp streaks
+      if (fxs.fx && this.eraTransition > 0.05) {
+        const wx = this.width * 0.5, n = this.quality >= 2 ? 48 : 20;
+        ctx.strokeStyle = hexRgba(theme.primary || "#ffffff", this.eraTransition * 0.5);
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        for (let i = 0; i < n; i++) {
+          const a = i * 2.399 + 0.3, r0 = (1 - this.eraTransition) * 60 + 40 + (i % 7) * 18;
+          const r1 = r0 + this.eraTransition * (120 + (i % 5) * 60);
+          ctx.moveTo(wx + Math.cos(a) * r0, cy + Math.sin(a) * r0);
+          ctx.lineTo(wx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
+        }
+        ctx.stroke();
+      }
+
+      // big number / combo pops
+      for (let i = this.pops.length - 1; i >= 0; i--) {
+        const pp = this.pops[i];
+        pp.life -= 1.1 * dt;
+        if (pp.life <= 0) { this.pops.splice(i, 1); continue; }
+        const k = 1 - pp.life;
+        ctx.globalAlpha = Math.min(1, pp.life * 2);
+        ctx.font = `800 ${Math.round(pp.size * (1 + Math.min(k * 6, 0.6) - k * 0.3))}px sans-serif`;
+        ctx.textAlign = "center";
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = "rgba(0,0,0,0.6)";
+        ctx.fillStyle = pp.color;
+        ctx.shadowColor = pp.color;
+        ctx.shadowBlur = 16;
+        const py = pp.y - k * 70;
+        ctx.strokeText(pp.text, pp.x, py);
+        ctx.fillText(pp.text, pp.x, py);
+        ctx.shadowBlur = 0;
+      }
+      ctx.globalAlpha = 1;
+
+      // bloom-like glow: blurred downscaled copy added back
+      if (fxs.fx && this.quality >= 2) {
+        const bw = Math.max(1, this.width >> 2), bh = Math.max(1, this.height >> 2);
+        const bc = this.bloomCanvas;
+        if (bc.width !== bw || bc.height !== bh) { bc.width = bw; bc.height = bh; }
+        const b = this.bloomCtx;
+        b.globalCompositeOperation = "source-over";
+        try { b.filter = "brightness(1.25) contrast(1.35) blur(2px)"; } catch (e) { /* unsupported */ }
+        b.drawImage(this.canvas, 0, 0, bw, bh);
+        b.filter = "none";
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = 0.42 + this.pulse * 0.2;
+        ctx.drawImage(bc, 0, 0, this.width, this.height);
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+      }
+
+      // vignette
+      if (fxs.fx) {
+        if (!this.vig || this.vigW !== this.width || this.vigH !== this.height) {
+          const R = Math.hypot(this.width, this.height) * 0.5;
+          const vg = ctx.createRadialGradient(this.width * 0.5, this.height * 0.5, R * 0.45, this.width * 0.5, this.height * 0.5, R);
+          vg.addColorStop(0, "rgba(0,0,0,0)");
+          vg.addColorStop(1, "rgba(0,0,6,0.68)");
+          this.vig = vg; this.vigW = this.width; this.vigH = this.height;
+        }
+        ctx.fillStyle = this.vig;
+        ctx.fillRect(0, 0, this.width, this.height);
+      }
     }
 
     renderDarkEnergyAura(ctx, t) {
@@ -3064,6 +3257,14 @@
     document.getElementById("epsDisplay").textContent = formatNum(getEps());
     document.getElementById("totalEarnedDisplay").textContent = `Run Matter: ${formatNum(state.runMatterEarned)}`;
     document.getElementById("eraBadge").textContent = ERAS[state.era].badge;
+    if (window.HUDUI) {
+      window.HUDUI.fmt = formatNum;
+      window.HUDUI.update({
+        era: state.era, eras: ERAS, matter: state.matter, energy: state.energy, antimatter: state.antimatter,
+        mps: getMps(), mpc: getMpc(), run: state.runMatterEarned, lifetime: state.lifetimeMatterEarned,
+        de: state.darkEnergy, prestige: state.prestigeCount
+      });
+    }
 
     const amPill = document.getElementById("antimatterPill");
     if (state.era >= 3 || state.antimatter > 0) {
@@ -3150,6 +3351,7 @@
     updateHUD();
     updateStructuresBar();
     showToast(`Cosmic Scale Expanded: ${era.name}!`);
+    if (window.HUDUI) { window.HUDUI.fmt = formatNum; window.HUDUI.eraBanner(era); }
   }
 
   function buyDePerk(id) {
@@ -3206,6 +3408,32 @@
     updateHUD();
     updateStructuresBar();
     showToast(`Big Crunch Complete! +${formatNum(pendingDE)} Dark Energy`);
+    if (window.HUDUI) { window.HUDUI.fmt = formatNum; window.HUDUI.crunch(pendingDE); }
+  }
+
+  /* ---- Shop UI helpers (UI only: bulk buy just repeats the original buy fn) ---- */
+  let buyQty = 1; // 1 | 10 | "max"
+
+  function shopPlan(costFn, base, owned) {
+    const cap = buyQty === "max" ? 500 : buyQty;
+    let n = 0, total = 0, left = state.matter;
+    for (let i = 0; i < cap; i++) {
+      const c = costFn(base, owned + i);
+      if (buyQty === "max" ? left < c : false) break;
+      left -= c; total += c; n++;
+    }
+    if (n === 0) { n = 1; total = costFn(base, owned); }
+    return { n, total };
+  }
+
+  function shopBuyMany(buyFn, costFn, base, getOwned, id) {
+    const cap = buyQty === "max" ? 500 : buyQty;
+    for (let i = 0; i < cap; i++) {
+      const before = getOwned();
+      if (state.matter < costFn(base, before)) break;
+      buyFn(id);
+      if (getOwned() === before) break;
+    }
   }
 
   function renderTab() {
@@ -3219,27 +3447,41 @@
       clkHeader.innerHTML = `<span>👆 Click Amplifiers</span><span>1.42x Cost • 8% MPS Cap</span>`;
       container.appendChild(clkHeader);
 
+      const qtyBar = document.createElement("div");
+      qtyBar.className = "shop-qty-bar";
+      qtyBar.innerHTML = `<span class="shop-qty-label">Buy</span>` +
+        [1, 10, "max"].map(q => `<button type="button" class="shop-qty-btn ${buyQty === q ? "active" : ""}" data-q="${q}">${q === "max" ? "Max" : "×" + q}</button>`).join("");
+      qtyBar.querySelectorAll(".shop-qty-btn").forEach(b => b.addEventListener("click", () => {
+        buyQty = b.dataset.q === "max" ? "max" : Number(b.dataset.q);
+        renderTab();
+      }));
+      container.appendChild(qtyBar);
+
       CLICK_UPGRADES.forEach(upg => {
         if (state.era < upg.era) return;
         const owned = state.clickUpgrades[upg.id] || 0;
-        const cost = getClickCost(upg.baseCost, owned);
+        const plan = shopPlan(getClickCost, upg.baseCost, owned);
+        const cost = plan.total;
         const btn = document.createElement("button");
-        btn.className = "upgrade-card";
+        btn.className = "upgrade-card shop-card";
         btn.dataset.costM = cost;
         btn.disabled = state.matter < cost;
+        btn.title = `${upg.name}: ${upg.desc}`;
         btn.innerHTML = `
           <div class="card-icon">${upg.icon}</div>
           <div class="card-body">
             <div class="card-title">${upg.name} <span class="era-tag">Era ${upg.era + 1}</span></div>
             <div class="card-desc">${upg.desc}</div>
             <div class="card-visual-tag">✨ ${upg.visual}</div>
+            <div class="shop-progress"><i></i></div>
           </div>
           <div class="card-right">
             <div class="card-cost">💠 ${formatNum(cost)}</div>
+            <div class="shop-qty-tag">×${plan.n}</div>
             <div class="card-owned">${owned}</div>
           </div>
         `;
-        btn.addEventListener("click", () => buyClickUpgrade(upg.id));
+        btn.addEventListener("click", () => shopBuyMany(buyClickUpgrade, getClickCost, upg.baseCost, () => state.clickUpgrades[upg.id] || 0, upg.id));
         container.appendChild(btn);
       });
 
@@ -3252,17 +3494,19 @@
         if (gen.era > state.era + 1) return;
         const lockedByEra = state.era < gen.era;
         const owned = state.generators[gen.id] || 0;
-        const cost = getGenCost(gen.baseCost, owned);
+        const plan = shopPlan(getGenCost, gen.baseCost, owned);
+        const cost = plan.total;
         const eachM = gen.mps * getGlobalMatterMult();
         const eachE = gen.eps * getGlobalEnergyMult();
         const eachA = gen.amps * getGlobalAntiMult();
 
         const btn = document.createElement("button");
-        btn.className = "upgrade-card";
+        btn.className = "upgrade-card shop-card";
         btn.dataset.costM = lockedByEra ? Infinity : cost;
         btn.disabled = lockedByEra || state.matter < cost;
 
         if (lockedByEra) {
+          btn.title = `Unlock Era ${gen.era + 1} to reveal this technology`;
           btn.innerHTML = `
             <div class="card-icon">🔒</div>
             <div class="card-body">
@@ -3276,6 +3520,7 @@
         } else {
           let prodLine = `+${formatNum(eachM)} 💠/s • +${formatNum(eachE)} ⚡/s`;
           if (gen.amps > 0) prodLine += ` • +${formatNum(eachA)} ⚛️/s`;
+          btn.title = `${gen.name}: ${gen.desc}\nEach produces ${prodLine}`;
           btn.innerHTML = `
             <div class="card-icon">${gen.icon}</div>
             <div class="card-body">
@@ -3283,13 +3528,15 @@
               <div class="card-desc">${gen.desc}</div>
               <div class="card-visual-tag">✨ ${gen.visual}</div>
               <div class="card-stats">${prodLine}</div>
+              <div class="shop-progress"><i></i></div>
             </div>
             <div class="card-right">
               <div class="card-cost">💠 ${formatNum(cost)}</div>
+              <div class="shop-qty-tag">${plan.n > 1 || buyQty !== 1 ? "×" + plan.n : "×1"}</div>
               <div class="card-owned">${owned}</div>
             </div>
           `;
-          btn.addEventListener("click", () => buyGenerator(gen.id));
+          btn.addEventListener("click", () => shopBuyMany(buyGenerator, getGenCost, gen.baseCost, () => state.generators[gen.id] || 0, gen.id));
         }
         container.appendChild(btn);
       });
@@ -3304,18 +3551,34 @@
       container.appendChild(header);
 
       const visible = RESEARCH.filter(r => r.era <= state.era + 1);
+      const tree = document.createElement("div");
+      tree.className = "rs-tree";
+      container.appendChild(tree);
+      let lastEra = -1, branch = null;
       visible.forEach(res => {
         const bought = !!state.research[res.id];
         const lockedByEra = state.era < res.era;
         const canAfford = !bought && !lockedByEra && state.energy >= res.costE && state.antimatter >= res.costA;
 
+        if (res.era !== lastEra) {
+          lastEra = res.era;
+          const lbl = document.createElement("div");
+          lbl.className = "rs-era-label" + (lockedByEra ? " rs-era-locked" : "");
+          lbl.textContent = `Era ${res.era + 1} · ${ERAS[res.era].name}`;
+          tree.appendChild(lbl);
+          branch = document.createElement("div");
+          branch.className = "rs-branch";
+          tree.appendChild(branch);
+        }
+
         const card = document.createElement("button");
-        card.className = `upgrade-card ${bought ? "unlocked-milestone" : ""}`;
+        card.className = `upgrade-card rs-node ${bought ? "unlocked-milestone rs-done" : ""} ${lockedByEra ? "rs-locked" : ""}`;
         card.dataset.costE = (bought || lockedByEra) ? Infinity : res.costE;
         card.dataset.costA = (bought || lockedByEra) ? Infinity : res.costA;
         card.disabled = bought || lockedByEra || !canAfford;
 
         if (lockedByEra) {
+          card.title = `Reach ${ERAS[res.era].name} to unlock`;
           card.innerHTML = `
             <div class="card-icon">🔒</div>
             <div class="card-body">
@@ -3331,18 +3594,19 @@
             ? `<div class="card-cost" style="color:var(--accent-green)">✅ Active</div>`
             : `<div class="card-cost energy">⚡ ${formatNum(res.costE)}</div>` +
               (res.costA > 0 ? `<div class="card-cost antimatter">⚛️ ${formatNum(res.costA)}</div>` : "");
-
+          card.title = `${res.name}: ${res.desc}`;
           card.innerHTML = `
             <div class="card-icon">${res.icon}</div>
             <div class="card-body">
               <div class="card-title">${res.name} <span class="era-tag">Era ${res.era + 1}</span></div>
               <div class="card-desc">${res.desc}</div>
+              ${bought ? "" : '<div class="shop-progress"><i></i></div>'}
             </div>
             <div class="card-right">${costHtml}</div>
           `;
           if (!bought) card.addEventListener("click", () => buyResearch(res.id));
         }
-        container.appendChild(card);
+        branch.appendChild(card);
       });
     }
 
@@ -3376,12 +3640,15 @@
           rightHtml = `<div class="card-cost">🔒 Locked</div>`;
         }
 
+        card.className += ` tile-era ${isNext ? "tile-era-next" : ""} ${isUnlocked ? "tile-era-done" : ""} ${state.era === era.id ? "tile-era-current" : ""}`;
+        card.title = `${era.name} — ${era.bonusText}`;
         card.innerHTML = `
           <div class="card-icon">${era.badge.split(" ")[0]}</div>
           <div class="card-body">
             <div class="card-title">${era.name} <span class="era-tag">Era ${era.id + 1}</span></div>
             <div class="card-desc">${era.desc}</div>
             <div class="card-stats">${era.bonusText}</div>
+            ${isNext ? '<div class="shop-progress"><i></i></div>' : ""}
           </div>
           <div class="card-right">${rightHtml}</div>
         `;
@@ -3477,6 +3744,20 @@
         state.antimatter >= ca &&
         state.darkEnergy >= cde;
       card.disabled = !affordable;
+      card.classList.toggle("shop-affordable", affordable);
+      const bar = card.querySelector(".shop-progress > i");
+      if (bar) {
+        let p = 0;
+        if (!impossible) {
+          const ratios = [];
+          if (cm > 0) ratios.push(state.matter / cm);
+          if (ce > 0) ratios.push(state.energy / ce);
+          if (ca > 0) ratios.push(state.antimatter / ca);
+          if (cde > 0) ratios.push(state.darkEnergy / cde);
+          p = ratios.length ? Math.min(1, Math.max(0, Math.min.apply(null, ratios))) : 1;
+        }
+        bar.style.width = (p * 100).toFixed(1) + "%";
+      }
     });
 
     if (activeTab === "prestige") {
